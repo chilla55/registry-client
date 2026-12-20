@@ -2,8 +2,10 @@ package registryclient
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"net"
 	"strings"
 	"sync"
@@ -81,6 +83,7 @@ type RegistryClientV2 struct {
 	sessionID string   // Session ID from registration
 	scanner   *bufio.Scanner
 	localIP   string // The container's IP on the web-net network
+	detectIP  func() string
 
 	// Event handling
 	handlers map[EventType][]EventHandler
@@ -92,8 +95,6 @@ type RegistryClientV2 struct {
 	instanceName    string
 	maintenancePort int
 	metadata        map[string]interface{}
-	failureCount    int
-	inExtendedRetry bool
 	done            chan struct{}
 
 	// Configuration storage for re-registration
@@ -107,83 +108,152 @@ type RegistryClientV2 struct {
 	inMaintenanceMode  bool
 	maintenanceTarget  string
 	maintenancePageURL string
-	lastIP             string // Last known IP to detect changes
+	maintenancePending bool // a local maintenance change not confirmed by the registry
 
 	// Logging
 	debug     bool   // Enable verbose logging
 	logPrefix string // Prefix for log messages
 
 	// Reconnection control
-	reconnecting bool       // Prevents concurrent reconnection attempts
-	reconnectMu  sync.Mutex // Protects reconnecting flag
+	reconnectMu   sync.Mutex // Protects reconnecting flag
+	wireMu        sync.Mutex // Serializes complete request/response exchanges and connection replacement.
+	closeOnce     sync.Once
+	keepaliveOnce sync.Once
 }
 
-// dialWithRetry attempts to dial with exponential backoff, handling DNS resolution failures
-// Retries infinitely with the same pattern as reconnectWithBackoff:
-// - First 5 attempts: exponential backoff (5s, 10s, 15s, 20s, 25s)
-// - After 5 attempts: 1-minute intervals indefinitely
-func (c *RegistryClientV2) dialWithRetry(addr string, attemptOffset int) (net.Conn, error) {
-	const maxQuickRetries = 5
-	attempt := attemptOffset
+const (
+	heartbeatInterval   = 5 * time.Second
+	pingTimeout         = 3 * time.Second
+	dialTimeout         = 3 * time.Second
+	registrationTimeout = 5 * time.Second
+	commandTimeout      = 30 * time.Second
+	maxRetryDelay       = 15 * time.Second
+)
 
-	for {
-		conn, err := net.Dial("tcp", addr)
+func retryDelay(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	delay := time.Second
+	for i := 1; i < attempt && delay < maxRetryDelay; i++ {
+		delay *= 2
+	}
+	if delay > maxRetryDelay {
+		delay = maxRetryDelay
+	}
+	// Equal jitter preserves a nonzero delay and caps it at maxRetryDelay.
+	return delay/2 + time.Duration(rand.Int63n(int64(delay/2)+1))
+}
+
+func (c *RegistryClientV2) waitRetry(delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-c.done:
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (c *RegistryClientV2) closed() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// dialWithRetry retries until successful or Close is called.
+func (c *RegistryClientV2) dialWithRetry(addr string, attemptOffset int) (net.Conn, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-c.done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	if attemptOffset < 1 {
+		attemptOffset = 1
+	}
+	dialer := net.Dialer{Timeout: dialTimeout, KeepAlive: 10 * time.Second}
+	for attempt := attemptOffset; ; attempt++ {
+		if c.closed() {
+			return nil, net.ErrClosed
+		}
+		conn, err := dialer.DialContext(ctx, "tcp", addr)
 		if err == nil {
-			// Success!
-			if attempt > 1 {
-				fmt.Printf("[client] Successfully connected after %d attempts\n", attempt)
+			if c.closed() {
+				_ = conn.Close()
+				return nil, net.ErrClosed
 			}
 			return conn, nil
 		}
-
-		// Check if it's a DNS resolution error (includes "no such host")
-		isDNSError := strings.Contains(err.Error(), "no such host") ||
-			strings.Contains(err.Error(), "Temporary failure in name resolution") ||
-			strings.Contains(err.Error(), "Name or service not known")
-
-		// Calculate retry delay using same logic as reconnectWithBackoff
-		var retryDelay time.Duration
-		if attempt <= maxQuickRetries {
-			// First 5 attempts: exponential backoff (5s, 10s, 15s, 20s, 25s)
-			retryDelay = time.Duration(attempt*5) * time.Second
-		} else {
-			// After 5 failures: 1-minute intervals
-			if attempt == maxQuickRetries+1 {
-				fmt.Printf("[client] Switching to extended retry mode (1-minute intervals)\n")
-
-				// Emit extended retry event
-				c.emit(Event{
-					Type:      EventExtendedRetry,
-					Data:      map[string]interface{}{"interval": "1m0s"},
-					Timestamp: time.Now(),
-				})
-			}
-			retryDelay = 60 * time.Second
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-
-		// Log the failure
-		if isDNSError {
-			fmt.Printf("[client] DNS resolution failed (attempt %d): %v - retrying in %v...\n",
-				attempt, err, retryDelay)
-		} else {
-			fmt.Printf("[client] Connection failed (attempt %d): %v - retrying in %v...\n",
-				attempt, err, retryDelay)
+		delay := retryDelay(attempt)
+		if attempt == 5 {
+			c.emit(Event{Type: EventExtendedRetry, Data: map[string]interface{}{"interval": maxRetryDelay.String()}, Timestamp: time.Now()})
 		}
-
-		// Emit retry event
-		c.emit(Event{
-			Type: EventRetrying,
-			Data: map[string]interface{}{
-				"attempt": attempt,
-				"error":   err.Error(),
-			},
-			Timestamp: time.Now(),
-		})
-
-		// Wait before retry
-		time.Sleep(retryDelay)
-		attempt++
+		fmt.Printf("[client] Connection failed (attempt %d): %v - retrying in %v...\n", attempt, err, delay)
+		c.emit(Event{Type: EventRetrying, Data: map[string]interface{}{"attempt": attempt, "error": err.Error()}, Timestamp: time.Now()})
+		if !c.waitRetry(delay) {
+			return nil, net.ErrClosed
+		}
 	}
+}
+
+// All helpers ending in Locked require wireMu.
+func (c *RegistryClientV2) invalidateLocked() {
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
+	c.conn = nil
+	c.scanner = nil
+}
+
+func (c *RegistryClientV2) beginCommand(timeout time.Duration) error {
+	c.wireMu.Lock()
+	if c.closed() || c.conn == nil || c.scanner == nil {
+		c.wireMu.Unlock()
+		return fmt.Errorf("registry not connected")
+	}
+	if err := c.conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		c.invalidateLocked()
+		c.wireMu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (c *RegistryClientV2) finishCommand() {
+	if c.conn != nil {
+		_ = c.conn.SetDeadline(time.Time{})
+	}
+	c.wireMu.Unlock()
+}
+
+func (c *RegistryClientV2) writeLocked(data []byte) (int, error) {
+	if c.conn == nil {
+		return 0, net.ErrClosed
+	}
+	n, err := c.conn.Write(data)
+	if err != nil {
+		c.invalidateLocked()
+	}
+	return n, err
+}
+
+func (c *RegistryClientV2) scanLocked() bool {
+	if c.scanner != nil && c.scanner.Scan() {
+		return true
+	}
+	c.invalidateLocked()
+	return false
 }
 
 // getContainerIP detects the container's IP address on the web-net network (10.2.2.0/24)
@@ -227,6 +297,7 @@ func getContainerIP() string {
 func NewRegistryClient(registryAddr string, serviceName string, instanceName string, maintenancePort int, metadata map[string]interface{}, debug bool) *RegistryClientV2 {
 	return &RegistryClientV2{
 		registryAddr:       registryAddr,
+		detectIP:           getContainerIP,
 		serviceName:        serviceName,
 		instanceName:       instanceName,
 		maintenancePort:    maintenancePort,
@@ -250,32 +321,26 @@ func (c *RegistryClientV2) Init() error {
 
 // InitWithCleanup establishes connection with optional route cleanup
 func (c *RegistryClientV2) InitWithCleanup(cleanupOldRoutes bool) error {
-	// Detect container IP first
-	localIP := getContainerIP()
+	c.wireMu.Lock()
+	localIP := c.detectIP()
 	if localIP == "" {
+		c.wireMu.Unlock()
 		return fmt.Errorf("failed to detect container IP address")
 	}
-	fmt.Printf("[client] Detected container IP: %s\n", localIP)
 	c.localIP = localIP
-	c.lastIP = localIP // Track initial IP for change detection
-
-	// Use IP as instance name if not provided
 	if c.instanceName == "" {
 		c.instanceName = localIP
 	}
-
-	if err := c.connect(); err != nil {
+	err := c.connect()
+	c.wireMu.Unlock()
+	if err != nil {
 		return err
 	}
-
-	// Cleanup old routes if requested
 	if cleanupOldRoutes {
 		if err := c.CleanupOldRoutes(); err != nil {
 			fmt.Printf("[client] Warning: failed to cleanup old routes: %v\n", err)
-			// Don't fail Init if cleanup fails
 		}
 	}
-
 	return nil
 }
 
@@ -289,15 +354,19 @@ func (c *RegistryClientV2) connect() error {
 	// Enable TCP keepalive on client side
 	if tcpConn, ok := conn.(*net.TCPConn); ok {
 		_ = tcpConn.SetKeepAlive(true)
-		_ = tcpConn.SetKeepAlivePeriod(30 * time.Second)
+		_ = tcpConn.SetKeepAlivePeriod(10 * time.Second)
 	}
 
+	_ = conn.SetDeadline(time.Now().Add(registrationTimeout))
 	scanner := bufio.NewScanner(conn)
 
 	// Register
 	metadataJSON, _ := json.Marshal(c.metadata)
 	registerCmd := fmt.Sprintf("REGISTER|%s|%s|%d|%s\n", c.serviceName, c.instanceName, c.maintenancePort, string(metadataJSON))
-	_, _ = conn.Write([]byte(registerCmd))
+	if _, err := conn.Write([]byte(registerCmd)); err != nil {
+		_ = conn.Close()
+		return err
+	}
 
 	if !scanner.Scan() {
 		_ = conn.Close()
@@ -314,6 +383,8 @@ func (c *RegistryClientV2) connect() error {
 	sessionID := parts[1]
 	fmt.Printf("[client] Registered with session ID: %s\n", sessionID)
 
+	_ = conn.SetDeadline(time.Time{})
+	c.invalidateLocked()
 	c.conn = conn
 	c.sessionID = sessionID
 	c.scanner = scanner
@@ -447,24 +518,19 @@ func (c *RegistryClientV2) CleanupOldRoutes() error {
 
 // AddRoute stages and applies a new route
 func (c *RegistryClientV2) AddRoute(domains []string, path string, backendURL string, priority int) (string, error) {
-	// Store route configuration for re-registration
-	c.configMu.Lock()
-	routeConfig := RouteConfig{
-		Domains:    domains,
-		Path:       path,
-		BackendURL: backendURL,
-		Priority:   priority,
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return "", err
 	}
-	c.storedRoutes = append(c.storedRoutes, routeConfig)
+	defer c.finishCommand()
+	routeConfig := RouteConfig{Domains: append([]string(nil), domains...), Path: path, BackendURL: backendURL, Priority: priority}
 	configKey := fmt.Sprintf("%v|%s|%s", domains, path, backendURL)
-	c.configMu.Unlock()
 
 	// Send to registry
 	domainStr := strings.Join(domains, ",")
 	cmd := fmt.Sprintf("ROUTE_ADD|%s|%s|%s|%s|%d\n", c.sessionID, domainStr, path, backendURL, priority)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return "", fmt.Errorf("no response from registry")
 	}
 
@@ -486,6 +552,7 @@ func (c *RegistryClientV2) AddRoute(domains []string, path string, backendURL st
 	// Store routeID mapping
 	c.configMu.Lock()
 	c.routeIDs[configKey] = routeID
+	c.storedRoutes = append(c.storedRoutes, routeConfig)
 	c.configMu.Unlock()
 
 	// Emit route added event
@@ -506,11 +573,15 @@ func (c *RegistryClientV2) AddRoute(domains []string, path string, backendURL st
 
 // AddRouteBulk adds multiple routes in bulk
 func (c *RegistryClientV2) AddRouteBulk(routes []map[string]interface{}) ([]map[string]string, error) {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return nil, err
+	}
+	defer c.finishCommand()
 	routesJSON, _ := json.Marshal(routes)
 	cmd := fmt.Sprintf("ROUTE_ADD_BULK|%s|%s\n", c.sessionID, string(routesJSON))
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return nil, fmt.Errorf("no response from registry")
 	}
 
@@ -530,10 +601,14 @@ func (c *RegistryClientV2) AddRouteBulk(routes []map[string]interface{}) ([]map[
 
 // ListRoutes gets all routes (active and staged)
 func (c *RegistryClientV2) ListRoutes() ([]interface{}, error) {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return nil, err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("ROUTE_LIST|%s\n", c.sessionID)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return nil, fmt.Errorf("no response from registry")
 	}
 
@@ -553,10 +628,14 @@ func (c *RegistryClientV2) ListRoutes() ([]interface{}, error) {
 
 // RemoveRoute removes a route
 func (c *RegistryClientV2) RemoveRoute(routeID string) error {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("ROUTE_REMOVE|%s|%s\n", c.sessionID, routeID)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return fmt.Errorf("no response from registry")
 	}
 
@@ -570,10 +649,14 @@ func (c *RegistryClientV2) RemoveRoute(routeID string) error {
 
 // UpdateRoute updates a route field
 func (c *RegistryClientV2) UpdateRoute(routeID string, field string, value string) error {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("ROUTE_UPDATE|%s|%s|%s|%s\n", c.sessionID, routeID, field, value)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return fmt.Errorf("no response from registry")
 	}
 
@@ -587,10 +670,14 @@ func (c *RegistryClientV2) UpdateRoute(routeID string, field string, value strin
 
 // SetHeaders sets response headers
 func (c *RegistryClientV2) SetHeaders(headerName string, headerValue string) error {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("HEADERS_SET|%s|ALL|%s|%s\n", c.sessionID, headerName, headerValue)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return fmt.Errorf("no response from registry")
 	}
 
@@ -604,15 +691,14 @@ func (c *RegistryClientV2) SetHeaders(headerName string, headerValue string) err
 
 // SetOptions sets configuration options
 func (c *RegistryClientV2) SetOptions(key string, value string) error {
-	// Store option for re-registration
-	c.configMu.Lock()
-	c.storedOptions[key] = value
-	c.configMu.Unlock()
-
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("OPTIONS_SET|%s|ALL|%s|%s\n", c.sessionID, key, value)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return fmt.Errorf("no response from registry")
 	}
 
@@ -621,11 +707,32 @@ func (c *RegistryClientV2) SetOptions(key string, value string) error {
 		return fmt.Errorf("set options failed: %s", response)
 	}
 
+	// Store option for re-registration
+	c.configMu.Lock()
+	c.storedOptions[key] = value
+	c.configMu.Unlock()
+
 	return nil
 }
 
 // SetHealthCheck configures health checks for a route
 func (c *RegistryClientV2) SetHealthCheck(routeID string, path string, interval string, timeout string) error {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return err
+	}
+	defer c.finishCommand()
+	cmd := fmt.Sprintf("HEALTH_SET|%s|%s|%s|%s|%s\n", c.sessionID, routeID, path, interval, timeout)
+	_, _ = c.writeLocked([]byte(cmd))
+
+	if !c.scanLocked() {
+		return fmt.Errorf("no response from registry")
+	}
+
+	response := c.scanner.Text()
+	if strings.HasPrefix(response, "ERROR") {
+		return fmt.Errorf("set health check failed: %s", response)
+	}
+
 	// Store health check configuration
 	c.configMu.Lock()
 	c.storedHealthChecks[routeID] = HealthCheckConfig{
@@ -635,18 +742,6 @@ func (c *RegistryClientV2) SetHealthCheck(routeID string, path string, interval 
 		Timeout:  timeout,
 	}
 	c.configMu.Unlock()
-
-	cmd := fmt.Sprintf("HEALTH_SET|%s|%s|%s|%s|%s\n", c.sessionID, routeID, path, interval, timeout)
-	_, _ = c.conn.Write([]byte(cmd))
-
-	if !c.scanner.Scan() {
-		return fmt.Errorf("no response from registry")
-	}
-
-	response := c.scanner.Text()
-	if strings.HasPrefix(response, "ERROR") {
-		return fmt.Errorf("set health check failed: %s", response)
-	}
 
 	// Emit health check set event
 	c.emit(Event{
@@ -665,10 +760,14 @@ func (c *RegistryClientV2) SetHealthCheck(routeID string, path string, interval 
 
 // SetRateLimit configures rate limiting for a route
 func (c *RegistryClientV2) SetRateLimit(routeID string, requests int, window string) error {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("RATELIMIT_SET|%s|%s|%d|%s\n", c.sessionID, routeID, requests, window)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return fmt.Errorf("no response from registry")
 	}
 
@@ -682,10 +781,14 @@ func (c *RegistryClientV2) SetRateLimit(routeID string, requests int, window str
 
 // SetCircuitBreaker configures circuit breaker for a route
 func (c *RegistryClientV2) SetCircuitBreaker(routeID string, threshold int, timeout string, halfOpenRequests int) error {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("CIRCUIT_BREAKER_SET|%s|%s|%d|%s|%d\n", c.sessionID, routeID, threshold, timeout, halfOpenRequests)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return fmt.Errorf("no response from registry")
 	}
 
@@ -699,10 +802,14 @@ func (c *RegistryClientV2) SetCircuitBreaker(routeID string, threshold int, time
 
 // ValidateConfig validates the staged configuration
 func (c *RegistryClientV2) ValidateConfig() error {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("CONFIG_VALIDATE|%s\n", c.sessionID)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return fmt.Errorf("no response from registry")
 	}
 
@@ -716,10 +823,14 @@ func (c *RegistryClientV2) ValidateConfig() error {
 
 // ApplyConfig applies all staged configuration changes
 func (c *RegistryClientV2) ApplyConfig() error {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("CONFIG_APPLY|%s\n", c.sessionID)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return fmt.Errorf("no response from registry")
 	}
 
@@ -742,10 +853,14 @@ func (c *RegistryClientV2) ApplyConfig() error {
 
 // RollbackConfig discards all staged changes
 func (c *RegistryClientV2) RollbackConfig() error {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("CONFIG_ROLLBACK|%s\n", c.sessionID)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return fmt.Errorf("no response from registry")
 	}
 
@@ -759,10 +874,14 @@ func (c *RegistryClientV2) RollbackConfig() error {
 
 // ConfigDiff shows differences between staged and active
 func (c *RegistryClientV2) ConfigDiff() (map[string]interface{}, error) {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return nil, err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("CONFIG_DIFF|%s\n", c.sessionID)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return nil, fmt.Errorf("no response from registry")
 	}
 
@@ -782,10 +901,14 @@ func (c *RegistryClientV2) ConfigDiff() (map[string]interface{}, error) {
 
 // DrainStart initiates graceful drain
 func (c *RegistryClientV2) DrainStart(durationSeconds int) (time.Time, error) {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return time.Time{}, err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("DRAIN_START|%s|%d\n", c.sessionID, durationSeconds)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return time.Time{}, fmt.Errorf("no response from registry")
 	}
 
@@ -806,10 +929,14 @@ func (c *RegistryClientV2) DrainStart(durationSeconds int) (time.Time, error) {
 
 // DrainStatus gets the current drain status
 func (c *RegistryClientV2) DrainStatus() (map[string]interface{}, error) {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return nil, err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("DRAIN_STATUS|%s\n", c.sessionID)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return nil, fmt.Errorf("no response from registry")
 	}
 
@@ -829,10 +956,14 @@ func (c *RegistryClientV2) DrainStatus() (map[string]interface{}, error) {
 
 // DrainCancel cancels the ongoing drain
 func (c *RegistryClientV2) DrainCancel() error {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("DRAIN_CANCEL|%s\n", c.sessionID)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return fmt.Errorf("no response from registry")
 	}
 
@@ -873,11 +1004,21 @@ func (c *RegistryClientV2) MaintenanceEnterRoute(route string) error {
 //
 // All communication uses the persistent TCP connection established during Init()
 func (c *RegistryClientV2) MaintenanceEnterWithURL(target string, maintenancePageURL string) error {
+	c.wireMu.Lock()
+	defer c.finishCommand()
+	if c.conn != nil {
+		_ = c.conn.SetDeadline(time.Now().Add(commandTimeout))
+	}
+	return c.maintenanceEnterLocked(target, maintenancePageURL)
+}
+
+func (c *RegistryClientV2) maintenanceEnterLocked(target string, maintenancePageURL string) error {
 	c.logInfo("Entering maintenance mode: target=%s", target)
 
 	// Track maintenance mode state immediately
 	c.configMu.Lock()
 	c.inMaintenanceMode = true
+	c.maintenancePending = true
 	c.maintenanceTarget = target
 	c.maintenancePageURL = maintenancePageURL
 	c.configMu.Unlock()
@@ -897,7 +1038,7 @@ func (c *RegistryClientV2) MaintenanceEnterWithURL(target string, maintenancePag
 		return nil
 	}
 
-	_, err := c.conn.Write([]byte(cmd))
+	_, err := c.writeLocked([]byte(cmd))
 	if err != nil {
 		c.logWarn("Failed to communicate with proxy - maintenance mode active locally only: %v", err)
 		c.emit(Event{
@@ -924,7 +1065,7 @@ func (c *RegistryClientV2) MaintenanceEnterWithURL(target string, maintenancePag
 	}
 
 	// Try to read ACK response
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		c.logWarn("No ACK from proxy within 30s - maintenance mode active locally only")
 		c.emit(Event{
 			Type: EventMaintenanceEntered,
@@ -954,10 +1095,13 @@ func (c *RegistryClientV2) MaintenanceEnterWithURL(target string, maintenancePag
 	}
 
 	// Wait for MAINT_OK confirmation from proxy
-	for c.scanner.Scan() {
+	for c.scanLocked() {
 		event := c.scanner.Text()
 		// go-proxy sends "MAINT_OK|target" so use prefix check
 		if strings.HasPrefix(event, "MAINT_OK") {
+			c.configMu.Lock()
+			c.maintenancePending = false
+			c.configMu.Unlock()
 			c.logInfo("Maintenance mode confirmed by proxy")
 			c.emit(Event{
 				Type: EventMaintenanceEntered,
@@ -1006,11 +1150,17 @@ func (c *RegistryClientV2) MaintenanceEnterWithURL(target string, maintenancePag
 //
 // All communication uses the persistent TCP connection established during Init()
 func (c *RegistryClientV2) MaintenanceExit(target string) error {
+	c.wireMu.Lock()
+	defer c.finishCommand()
+	if c.conn != nil {
+		_ = c.conn.SetDeadline(time.Now().Add(commandTimeout))
+	}
 	c.logInfo("Exiting maintenance mode: target=%s", target)
 
 	// Update maintenance mode state
 	c.configMu.Lock()
 	c.inMaintenanceMode = false
+	c.maintenancePending = true
 	c.maintenanceTarget = ""
 	c.maintenancePageURL = ""
 	c.configMu.Unlock()
@@ -1027,7 +1177,7 @@ func (c *RegistryClientV2) MaintenanceExit(target string) error {
 	}
 
 	cmd := fmt.Sprintf("MAINT_EXIT|%s|%s\n", c.sessionID, target)
-	_, err := c.conn.Write([]byte(cmd))
+	_, err := c.writeLocked([]byte(cmd))
 	if err != nil {
 		c.logWarn("Failed to communicate with proxy for maintenance exit: %v", err)
 		c.emit(Event{
@@ -1045,7 +1195,7 @@ func (c *RegistryClientV2) MaintenanceExit(target string) error {
 	c.maintenancePageURL = ""
 	c.configMu.Unlock()
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		c.errorEvent("No response from proxy for maintenance exit", nil, nil)
 		return fmt.Errorf("no response from registry")
 	}
@@ -1065,10 +1215,13 @@ func (c *RegistryClientV2) MaintenanceExit(target string) error {
 		defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
 	}
 
-	for c.scanner.Scan() {
+	for c.scanLocked() {
 		event := c.scanner.Text()
 		// go-proxy sends "MAINT_OK|target" so use prefix check
 		if strings.HasPrefix(event, "MAINT_OK") {
+			c.configMu.Lock()
+			c.maintenancePending = false
+			c.configMu.Unlock()
 			c.logEvent("info", "Proxy confirmed maintenance exit", map[string]interface{}{
 				"target": target,
 			})
@@ -1103,10 +1256,14 @@ func (c *RegistryClientV2) MaintenanceExitRoute(route string) error {
 // MaintenanceStatus gets maintenance status
 // Uses the persistent TCP connection for the query
 func (c *RegistryClientV2) MaintenanceStatus() (map[string]interface{}, error) {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return nil, err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("MAINT_STATUS|%s\n", c.sessionID)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return nil, fmt.Errorf("no response from registry")
 	}
 
@@ -1126,10 +1283,14 @@ func (c *RegistryClientV2) MaintenanceStatus() (map[string]interface{}, error) {
 
 // GetStats retrieves statistics for the service
 func (c *RegistryClientV2) GetStats() ([]interface{}, error) {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return nil, err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("STATS_GET|%s\n", c.sessionID)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return nil, fmt.Errorf("no response from registry")
 	}
 
@@ -1149,10 +1310,14 @@ func (c *RegistryClientV2) GetStats() ([]interface{}, error) {
 
 // TestBackend tests if a backend is reachable
 func (c *RegistryClientV2) TestBackend(backendURL string) (map[string]interface{}, error) {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return nil, err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("BACKEND_TEST|%s|%s\n", c.sessionID, backendURL)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return nil, fmt.Errorf("no response from registry")
 	}
 
@@ -1172,10 +1337,14 @@ func (c *RegistryClientV2) TestBackend(backendURL string) (map[string]interface{
 
 // SessionInfo gets session information
 func (c *RegistryClientV2) SessionInfo() (map[string]interface{}, error) {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return nil, err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("SESSION_INFO|%s\n", c.sessionID)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return nil, fmt.Errorf("no response from registry")
 	}
 
@@ -1195,23 +1364,23 @@ func (c *RegistryClientV2) SessionInfo() (map[string]interface{}, error) {
 
 // Ping keeps the connection alive
 func (c *RegistryClientV2) Ping() error {
-	// Set a read deadline so we don't block forever on a half-open connection
-	if tc, ok := c.conn.(interface{ SetReadDeadline(time.Time) error }); ok {
-		_ = tc.SetReadDeadline(time.Now().Add(10 * time.Second))
-		defer func() { _ = tc.SetReadDeadline(time.Time{}) }()
+	if err := c.beginCommand(pingTimeout); err != nil {
+		return err
 	}
+	defer c.finishCommand()
 
 	cmd := fmt.Sprintf("PING|%s\n", c.sessionID)
-	if _, err := c.conn.Write([]byte(cmd)); err != nil {
+	if _, err := c.writeLocked([]byte(cmd)); err != nil {
 		return fmt.Errorf("ping write failed: %w", err)
 	}
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return fmt.Errorf("no response from registry")
 	}
 
 	response := c.scanner.Text()
 	if response != "PONG" {
+		c.invalidateLocked()
 		return fmt.Errorf("unexpected response to ping: %s", response)
 	}
 
@@ -1220,10 +1389,14 @@ func (c *RegistryClientV2) Ping() error {
 
 // Shutdown gracefully shuts down the service
 func (c *RegistryClientV2) Shutdown() error {
+	if err := c.beginCommand(commandTimeout); err != nil {
+		return err
+	}
+	defer c.finishCommand()
 	cmd := fmt.Sprintf("CLIENT_SHUTDOWN|%s\n", c.sessionID)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return fmt.Errorf("no response from registry")
 	}
 
@@ -1232,7 +1405,8 @@ func (c *RegistryClientV2) Shutdown() error {
 		return fmt.Errorf("shutdown failed: %s", response)
 	}
 
-	_ = c.conn.Close()
+	c.invalidateLocked()
+	c.closeOnce.Do(func() { close(c.done) })
 
 	// Emit disconnected event
 	c.emit(Event{
@@ -1246,15 +1420,11 @@ func (c *RegistryClientV2) Shutdown() error {
 
 // Close closes the connection and stops the keepalive loop
 func (c *RegistryClientV2) Close() {
-	close(c.done)
-	if c.conn != nil {
-		_ = c.conn.Close()
-	}
-	c.emit(Event{
-		Type:      EventDisconnected,
-		Data:      map[string]interface{}{"reason": "close"},
-		Timestamp: time.Now(),
-	})
+	c.closeOnce.Do(func() { close(c.done) })
+	c.wireMu.Lock()
+	c.invalidateLocked()
+	c.wireMu.Unlock()
+	c.emit(Event{Type: EventDisconnected, Data: map[string]interface{}{"reason": "close"}, Timestamp: time.Now()})
 }
 
 // On registers an event handler for a specific event type
@@ -1274,7 +1444,7 @@ func (c *RegistryClientV2) Off(eventType EventType) {
 // emit triggers all handlers for a specific event
 func (c *RegistryClientV2) emit(event Event) {
 	c.mu.RLock()
-	handlers := c.handlers[event.Type]
+	handlers := append([]EventHandler(nil), c.handlers[event.Type]...)
 	c.mu.RUnlock()
 
 	for _, handler := range handlers {
@@ -1285,204 +1455,164 @@ func (c *RegistryClientV2) emit(event Event) {
 
 // GetLocalIP returns the detected container IP address
 func (c *RegistryClientV2) GetLocalIP() string {
+	c.wireMu.Lock()
+	defer c.wireMu.Unlock()
 	return c.localIP
 }
 
 // BuildBackendURL builds a backend URL using the container's IP and specified port
 func (c *RegistryClientV2) BuildBackendURL(port string) string {
-	return fmt.Sprintf("http://%s:%s", c.localIP, port)
+	return fmt.Sprintf("http://%s:%s", c.GetLocalIP(), port)
 }
 
 // BuildMaintenanceURL builds a maintenance URL using the container's IP and specified port
 func (c *RegistryClientV2) BuildMaintenanceURL(port string) string {
-	return fmt.Sprintf("http://%s:%s/", c.localIP, port)
+	return fmt.Sprintf("http://%s:%s/", c.GetLocalIP(), port)
 }
 
 // StartKeepalive starts the keepalive loop with automatic retry mechanism
 func (c *RegistryClientV2) StartKeepalive() {
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
+	c.keepaliveOnce.Do(c.keepaliveLoop)
+}
 
+func (c *RegistryClientV2) keepaliveLoop() {
+	ticker := time.NewTicker(heartbeatInterval)
+	defer ticker.Stop()
 	for {
 		select {
-		case <-ticker.C:
-			err := c.Ping()
-			if err != nil {
-				c.failureCount++
-				fmt.Printf("[client] Keepalive ping failed (attempt %d): %v\n", c.failureCount, err)
-
-				// Emit retry event
-				c.emit(Event{
-					Type: EventRetrying,
-					Data: map[string]interface{}{
-						"attempt": c.failureCount,
-						"error":   err.Error(),
-					},
-					Timestamp: time.Now(),
-				})
-
-				// Try to reconnect (only if not already reconnecting)
-				c.reconnectMu.Lock()
-				if !c.reconnecting {
-					c.reconnecting = true
-					c.reconnectMu.Unlock()
-					go c.handleReconnect()
-				} else {
-					c.reconnectMu.Unlock()
-				}
-			} else {
-				// Successful ping - reset failure count
-				if c.failureCount > 0 {
-					c.failureCount = 0
-					if c.inExtendedRetry {
-						fmt.Printf("[client] Connection stable, returning to normal ping interval\n")
-						c.inExtendedRetry = false
-					}
-				}
-			}
 		case <-c.done:
 			return
-		}
-	}
-}
-
-// handleReconnect manages the reconnection process
-// dialWithRetry will handle all retry logic with exponential backoff
-func (c *RegistryClientV2) handleReconnect() {
-	defer func() {
-		c.reconnectMu.Lock()
-		c.reconnecting = false
-		c.reconnectMu.Unlock()
-	}()
-
-	// reconnect() calls dialWithRetry() which handles infinite retry with backoff
-	if err := c.reconnect(); err != nil {
-		// This should never happen since dialWithRetry retries infinitely
-		fmt.Printf("[client] Reconnection failed unexpectedly: %v\n", err)
-		return
-	}
-
-	// Connection successful - reset counters
-	c.failureCount = 0
-	if c.inExtendedRetry {
-		fmt.Print("[client] Connection restored! Returning to normal behavior\n")
-		c.inExtendedRetry = false
-	}
-	fmt.Print("[client] Successfully reconnected to registry\n")
-
-	// Emit reconnected event
-	c.emit(Event{
-		Type:      EventReconnected,
-		Data:      map[string]interface{}{"session_id": c.sessionID},
-		Timestamp: time.Now(),
-	})
-}
-
-// reconnect attempts to reconnect to the registry
-func (c *RegistryClientV2) reconnect() error {
-	// Close old connection if it exists
-	if c.conn != nil {
-		_ = c.conn.Close()
-	}
-
-	// Detect container IP
-	localIP := getContainerIP()
-	if localIP == "" {
-		return fmt.Errorf("failed to detect container IP address")
-	}
-	c.localIP = localIP
-
-	// Establish new TCP connection
-	// Use current failure count to continue retry sequence
-	conn, err := c.dialWithRetry(c.registryAddr, c.failureCount)
-	if err != nil {
-		return fmt.Errorf("failed to dial: %w", err)
-	}
-
-	// Enable TCP keepalive
-	if tcpConn, ok := conn.(*net.TCPConn); ok {
-		_ = tcpConn.SetKeepAlive(true)
-		_ = tcpConn.SetKeepAlivePeriod(30 * time.Second)
-	}
-
-	scanner := bufio.NewScanner(conn)
-
-	// Try to reconnect to existing session first
-	if c.sessionID != "" {
-		reconnectCmd := fmt.Sprintf("RECONNECT|%s\n", c.sessionID)
-		_, _ = conn.Write([]byte(reconnectCmd))
-
-		if scanner.Scan() {
-			response := scanner.Text()
-			switch response {
-			case "OK":
-				// Session restored successfully, routes reactivated
-				fmt.Printf("[client] Session %s restored, routes reactivated\n", c.sessionID)
-				c.conn = conn
-				c.scanner = scanner
-
-				// Emit connected event
-				c.emit(Event{
-					Type:      EventConnected,
-					Data:      map[string]interface{}{"session_id": c.sessionID, "local_ip": c.localIP, "reconnected": true},
-					Timestamp: time.Now(),
-				})
-				return nil
-			case "REREGISTER":
-				// Session expired, need to re-register
-				fmt.Printf("[client] Session expired, re-registering...\n")
-				// Fall through to registration
+		case <-ticker.C:
+			if err := c.Ping(); err != nil {
+				if c.closed() {
+					return
+				}
+				fmt.Printf("[client] Keepalive failed: %v\n", err)
+				c.emit(Event{Type: EventRetrying, Data: map[string]interface{}{"attempt": 1, "error": err.Error()}, Timestamp: time.Now()})
+				// Never ping a connection while it is being replaced or replayed.
+				c.handleReconnect()
+				ticker.Reset(heartbeatInterval)
 			}
 		}
 	}
+}
 
-	// Session not found or expired - do full registration
-	metadataJSON, _ := json.Marshal(c.metadata)
-	registerCmd := fmt.Sprintf("REGISTER|%s|%s|%d|%s\n", c.serviceName, c.instanceName, c.maintenancePort, string(metadataJSON))
-	_, _ = conn.Write([]byte(registerCmd))
-
-	if !scanner.Scan() {
-		_ = conn.Close()
-		return fmt.Errorf("no response from registry")
+func (c *RegistryClientV2) handleReconnect() {
+	for attempt := 1; !c.closed(); attempt++ {
+		if err := c.reconnect(); err != nil {
+			if c.closed() {
+				return
+			}
+			fmt.Printf("[client] Reconnection failed: %v\n", err)
+			if !c.waitRetry(retryDelay(attempt)) {
+				return
+			}
+			continue
+		}
+		c.wireMu.Lock()
+		sessionID := c.sessionID
+		c.wireMu.Unlock()
+		c.emit(Event{Type: EventReconnected, Data: map[string]interface{}{"session_id": sessionID}, Timestamp: time.Now()})
+		fmt.Print("[client] Successfully reconnected to registry\n")
+		return
 	}
+}
 
-	response := scanner.Text()
-	parts := strings.Split(response, "|")
-	if len(parts) < 2 || parts[0] != "ACK" {
-		_ = conn.Close()
-		return fmt.Errorf("registration failed: %s", response)
+func (c *RegistryClientV2) reconnect() error {
+	c.reconnectMu.Lock()
+	defer c.reconnectMu.Unlock()
+	c.wireMu.Lock()
+	c.invalidateLocked()
+	currentIP := c.detectIP()
+	if currentIP == "" || currentIP != c.localIP {
+		oldIP := c.localIP
+		c.wireMu.Unlock()
+		c.emit(Event{Type: EventIPChanged, Data: map[string]interface{}{"old_ip": oldIP, "new_ip": currentIP}, Timestamp: time.Now()})
+		return fmt.Errorf("local IP changed or unavailable; restart client to rebuild backend configuration")
 	}
+	c.wireMu.Unlock()
 
-	sessionID := parts[1]
-	fmt.Printf("[client] Re-registered with new session ID: %s\n", sessionID)
-
+	conn, err := c.dialWithRetry(c.registryAddr, 1)
+	if err != nil {
+		return err
+	}
+	c.wireMu.Lock()
+	defer c.finishCommand()
+	if c.closed() {
+		_ = conn.Close()
+		return net.ErrClosed
+	}
 	c.conn = conn
+	c.scanner = bufio.NewScanner(conn)
+	// A failed attempt must not leave a partially registered session usable.
+	success := false
+	defer func() {
+		if !success {
+			c.invalidateLocked()
+		}
+	}()
+	if err := conn.SetDeadline(time.Now().Add(registrationTimeout)); err != nil {
+		return err
+	}
+
+	c.configMu.Lock()
+	pending := c.maintenancePending
+	c.configMu.Unlock()
+	if c.sessionID != "" && !pending {
+		if _, err := c.writeLocked([]byte(fmt.Sprintf("RECONNECT|%s\n", c.sessionID))); err != nil {
+			return err
+		}
+		if !c.scanLocked() {
+			return fmt.Errorf("no response to reconnect")
+		}
+		response := c.scanner.Text()
+		if response == "OK" {
+			success = true
+			c.emit(Event{Type: EventConnected, Data: map[string]interface{}{"session_id": c.sessionID, "local_ip": c.localIP, "reconnected": true}, Timestamp: time.Now()})
+			return nil
+		}
+		// Old servers reject RECONNECT on a fresh socket before REGISTER.
+		if response != "REREGISTER" && response != "ERROR|no session" {
+			return fmt.Errorf("reconnect rejected: %s", response)
+		}
+	}
+	metadataJSON, err := json.Marshal(c.metadata)
+	if err != nil {
+		return err
+	}
+	cmd := fmt.Sprintf("REGISTER|%s|%s|%d|%s\n", c.serviceName, c.instanceName, c.maintenancePort, string(metadataJSON))
+	if _, err := c.writeLocked([]byte(cmd)); err != nil {
+		return err
+	}
+	if !c.scanLocked() {
+		return fmt.Errorf("no response to registration")
+	}
+	parts := strings.SplitN(c.scanner.Text(), "|", 2)
+	if len(parts) != 2 || parts[0] != "ACK" || parts[1] == "" {
+		return fmt.Errorf("registration failed: %v", parts)
+	}
+	sessionID := parts[1]
 	c.sessionID = sessionID
-	c.scanner = scanner
-
-	// Replay stored configuration after re-registration
+	// If replay fails, force fresh registration next time, not reuse of an incomplete session.
+	defer func() {
+		if !success {
+			c.sessionID = ""
+		}
+	}()
+	if err := c.conn.SetDeadline(time.Now().Add(commandTimeout)); err != nil {
+		return err
+	}
 	if err := c.replayConfiguration(); err != nil {
-		fmt.Printf("[client] Warning: failed to replay configuration: %v\n", err)
-		// Don't fail reconnect, just log the warning
+		return fmt.Errorf("replay failed: %w", err)
 	}
-
-	// Check for IP changes and cleanup stale routes if needed
-	if err := c.checkIPChange(); err != nil {
-		fmt.Printf("[client] Warning: IP change check failed: %v\n", err)
-	}
-
-	// Restore maintenance mode if it was active
 	if err := c.restoreMaintenanceModeIfNeeded(); err != nil {
-		fmt.Printf("[client] Warning: failed to restore maintenance mode: %v\n", err)
+		return fmt.Errorf("maintenance restore failed: %w", err)
 	}
-
-	// Emit connected event
-	c.emit(Event{
-		Type:      EventConnected,
-		Data:      map[string]interface{}{"session_id": sessionID, "local_ip": c.localIP, "reregistered": true},
-		Timestamp: time.Now(),
-	})
-
+	c.configMu.Lock()
+	c.maintenancePending = false
+	c.configMu.Unlock()
+	success = true
+	c.emit(Event{Type: EventConnected, Data: map[string]interface{}{"session_id": sessionID, "local_ip": c.localIP, "reregistered": true}, Timestamp: time.Now()})
 	return nil
 }
 
@@ -1493,22 +1623,23 @@ func (c *RegistryClientV2) replayConfiguration() error {
 
 	fmt.Print("[client] Replaying stored configuration...\n")
 
-	// Clear old route IDs
-	c.routeIDs = make(map[string]string)
+	// Build a replacement mapping without destroying the previous one on failure.
+	newRouteIDs := make(map[string]string)
+	oldToNew := make(map[string]string)
 
 	// Re-add all routes
 	for _, route := range c.storedRoutes {
 		domainStr := strings.Join(route.Domains, ",")
 		cmd := fmt.Sprintf("ROUTE_ADD|%s|%s|%s|%s|%d\n", c.sessionID, domainStr, route.Path, route.BackendURL, route.Priority)
-		_, _ = c.conn.Write([]byte(cmd))
+		_, _ = c.writeLocked([]byte(cmd))
 
-		if !c.scanner.Scan() {
+		if !c.scanLocked() {
 			return fmt.Errorf("no response for route add")
 		}
 
 		response := c.scanner.Text()
 		parts := strings.Split(response, "|")
-		if parts[0] != "ROUTE_OK" {
+		if len(parts) < 2 || parts[0] != "ROUTE_OK" || parts[1] == "" {
 			return fmt.Errorf("route add failed: %s", response)
 		}
 
@@ -1518,46 +1649,41 @@ func (c *RegistryClientV2) replayConfiguration() error {
 		}
 
 		configKey := fmt.Sprintf("%v|%s|%s", route.Domains, route.Path, route.BackendURL)
-		c.routeIDs[configKey] = routeID
+		newRouteIDs[configKey] = routeID
+		if old, ok := c.routeIDs[configKey]; ok {
+			oldToNew[old] = routeID
+		}
 		fmt.Printf("[client] Re-added route: %v%s -> %s (ID: %s)\n", route.Domains, route.Path, route.BackendURL, routeID)
 	}
 
-	// Re-apply health checks
-	// Note: After re-registration, we have new route IDs. The old health checks
-	// are stored by old route IDs, but we need to apply them to new route IDs.
-	// Since we re-added routes in the same order, we'll try to apply each health check
-	// to all new routes and use the first successful one.
+	// Reapply each health check to its original logical route, not a random one.
 	newHealthChecks := make(map[string]HealthCheckConfig)
-	for _, hc := range c.storedHealthChecks {
-		applied := false
-		for _, newRouteID := range c.routeIDs {
-			cmd := fmt.Sprintf("HEALTH_SET|%s|%s|%s|%s|%s\n", c.sessionID, newRouteID, hc.Path, hc.Interval, hc.Timeout)
-			_, _ = c.conn.Write([]byte(cmd))
-
-			if !c.scanner.Scan() {
-				return fmt.Errorf("no response for health check")
-			}
-
-			response := c.scanner.Text()
-			if !strings.HasPrefix(response, "ERROR") {
-				newHealthChecks[newRouteID] = hc
-				fmt.Printf("[client] Re-applied health check for route %s\n", newRouteID)
-				applied = true
-				break // Only apply once
-			}
+	for oldID, hc := range c.storedHealthChecks {
+		newID, ok := oldToNew[oldID]
+		if !ok {
+			return fmt.Errorf("no re-added route for health check %s", oldID)
 		}
-		if !applied {
-			fmt.Printf("[client] Warning: Could not re-apply health check %+v\n", hc)
+		cmd := fmt.Sprintf("HEALTH_SET|%s|%s|%s|%s|%s\n", c.sessionID, newID, hc.Path, hc.Interval, hc.Timeout)
+		if _, err := c.writeLocked([]byte(cmd)); err != nil {
+			return err
 		}
+		if !c.scanLocked() {
+			return fmt.Errorf("no response for health check")
+		}
+		response := c.scanner.Text()
+		if response != "OK" && response != "HEALTH_OK" {
+			return fmt.Errorf("health check failed: %s", response)
+		}
+		hc.RouteID = newID
+		newHealthChecks[newID] = hc
 	}
-	c.storedHealthChecks = newHealthChecks
 
 	// Re-apply options
 	for key, value := range c.storedOptions {
 		cmd := fmt.Sprintf("OPTIONS_SET|%s|ALL|%s|%s\n", c.sessionID, key, value)
-		_, _ = c.conn.Write([]byte(cmd))
+		_, _ = c.writeLocked([]byte(cmd))
 
-		if !c.scanner.Scan() {
+		if !c.scanLocked() {
 			return fmt.Errorf("no response for options set")
 		}
 
@@ -1570,9 +1696,9 @@ func (c *RegistryClientV2) replayConfiguration() error {
 
 	// Apply configuration
 	cmd := fmt.Sprintf("CONFIG_APPLY|%s\n", c.sessionID)
-	_, _ = c.conn.Write([]byte(cmd))
+	_, _ = c.writeLocked([]byte(cmd))
 
-	if !c.scanner.Scan() {
+	if !c.scanLocked() {
 		return fmt.Errorf("no response for config apply")
 	}
 
@@ -1581,6 +1707,8 @@ func (c *RegistryClientV2) replayConfiguration() error {
 		return fmt.Errorf("config apply failed: %s", response)
 	}
 
+	c.routeIDs = newRouteIDs
+	c.storedHealthChecks = newHealthChecks
 	fmt.Print("[client] Configuration replayed and applied successfully\n")
 	return nil
 }
@@ -1590,54 +1718,6 @@ func (c *RegistryClientV2) IsInMaintenanceMode() bool {
 	c.configMu.Lock()
 	defer c.configMu.Unlock()
 	return c.inMaintenanceMode
-}
-
-// checkIPChange detects if the container IP has changed and cleans up stale routes
-func (c *RegistryClientV2) checkIPChange() error {
-	currentIP := getContainerIP()
-	if currentIP == "" {
-		return fmt.Errorf("failed to detect current IP")
-	}
-
-	c.configMu.Lock()
-	lastIP := c.lastIP
-	c.configMu.Unlock()
-
-	if currentIP != lastIP {
-		c.logEvent("info", "IP address changed - cleaning up stale routes", map[string]interface{}{
-			"old_ip": lastIP,
-			"new_ip": currentIP,
-		})
-
-		// Emit IP changed event
-		c.emit(Event{
-			Type: EventIPChanged,
-			Data: map[string]interface{}{
-				"old_ip": lastIP,
-				"new_ip": currentIP,
-			},
-			Timestamp: time.Now(),
-		})
-
-		// Update local IP
-		c.localIP = currentIP
-		c.configMu.Lock()
-		c.lastIP = currentIP
-		c.configMu.Unlock()
-
-		// Cleanup old routes with the old IP
-		if err := c.CleanupOldRoutes(); err != nil {
-			c.errorEvent("Failed to cleanup old routes after IP change", err, map[string]interface{}{
-				"old_ip": lastIP,
-				"new_ip": currentIP,
-			})
-		}
-
-		// Re-register with new IP
-		return c.Init()
-	}
-
-	return nil
 }
 
 // restoreMaintenanceModeIfNeeded re-enters maintenance mode after reconnection if it was active
@@ -1650,7 +1730,24 @@ func (c *RegistryClientV2) restoreMaintenanceModeIfNeeded() error {
 
 	if inMaintenance {
 		fmt.Printf("[client] Restoring maintenance mode: target=%s\n", target)
-		return c.MaintenanceEnterWithURL(target, pageURL)
+		if err := c.conn.SetDeadline(time.Now().Add(commandTimeout)); err != nil {
+			return err
+		}
+		if _, err := c.writeLocked([]byte(fmt.Sprintf("MAINT_ENTER|%s|%s|%s\n", c.sessionID, target, pageURL))); err != nil {
+			return err
+		}
+		if !c.scanLocked() {
+			return fmt.Errorf("maintenance ACK missing")
+		}
+		if response := c.scanner.Text(); response != "ACK" {
+			return fmt.Errorf("maintenance rejected: %s", response)
+		}
+		if !c.scanLocked() {
+			return fmt.Errorf("maintenance confirmation missing")
+		}
+		if response := c.scanner.Text(); !strings.HasPrefix(response, "MAINT_OK") {
+			return fmt.Errorf("maintenance confirmation failed: %s", response)
+		}
 	}
 
 	return nil

@@ -194,6 +194,13 @@ func (m *MockRegistry) GetAddress() string {
 	return m.address
 }
 
+// Use a stable simulated Pod IP; localhost mock tests must not depend on host NICs.
+func newMockClient(addr, service, instance string, port int, metadata map[string]interface{}, debug bool) *RegistryClientV2 {
+	c := NewRegistryClient(addr, service, instance, port, metadata, debug)
+	c.detectIP = func() string { return "10.251.1.10" }
+	return c
+}
+
 // Integration tests using mock registry
 
 func TestInitWithMockRegistry(t *testing.T) {
@@ -203,7 +210,7 @@ func TestInitWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -251,7 +258,7 @@ func TestPingWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -279,7 +286,7 @@ func TestAddRouteWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -340,7 +347,7 @@ func TestListRoutesWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -372,7 +379,7 @@ func TestSetHeadersWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -400,7 +407,7 @@ func TestSetOptionsWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -428,7 +435,7 @@ func TestSetHealthCheckWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -472,7 +479,7 @@ func TestApplyConfigWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -516,7 +523,7 @@ func TestShutdownWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -559,7 +566,7 @@ func TestRemoveRouteWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -587,7 +594,7 @@ func TestUpdateRouteWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -615,7 +622,7 @@ func TestSetRateLimitWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -643,7 +650,7 @@ func TestSetCircuitBreakerWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -671,7 +678,7 @@ func TestValidateConfigWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -699,7 +706,7 @@ func TestRollbackConfigWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -727,7 +734,7 @@ func TestConfigDiffWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -759,7 +766,7 @@ func TestDrainStartWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -791,7 +798,7 @@ func TestDrainStatusWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -823,7 +830,7 @@ func TestDrainCancelWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -851,7 +858,7 @@ func TestMaintenanceStatusWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -883,7 +890,7 @@ func TestGetStatsWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -915,7 +922,7 @@ func TestTestBackendWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -947,7 +954,7 @@ func TestSessionInfoWithMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -980,7 +987,7 @@ func TestMaintenanceEnterWithURLMockRegistry(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -1029,7 +1036,7 @@ func TestMultipleRouteAdditions(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -1084,7 +1091,7 @@ func TestConfigurationStorage(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -1153,7 +1160,7 @@ func TestInitDefaultsToInitWithCleanupTrue(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
@@ -1183,7 +1190,7 @@ func TestReconnectWithExistingSession(t *testing.T) {
 	}
 	defer mock.Close()
 
-	client := NewRegistryClient(
+	client := newMockClient(
 		mock.GetAddress(),
 		"test-service",
 		"test-instance",
